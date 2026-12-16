@@ -116,6 +116,8 @@ If app-server payloads are sparse, missing normalized fields carry forward the p
 
 The database stores Codex's `usedPercent` values. Dashboard and monitor cards display remaining quota as `100 - usedPercent` so the UI aligns with Codex's `Usage remaining` menu.
 
+Concurrent refresh requests for the same account share one backend call. Scheduled polling delays retries after consecutive backend failures, starting at 60 seconds and doubling to a maximum of 30 minutes; a successful refresh resets the delay. Manual refreshes and smart anchors bypass the delay. Cooldowns and runtime counters are held in memory and reset on restart.
+
 Manual refresh failures are recorded as `telemetry.refresh.failed` warning events. If no newer successful snapshot exists, the account card enters a telemetry-error state with the stored failure detail.
 
 ## Live Updates
@@ -226,3 +228,19 @@ Root-run Proxmox updates can create root-owned files in `.git/objects`, `.venv`,
 Dashboard-triggered real updates run as `aiquota`. Because that user should not receive broad systemd privileges, the installer creates a root-owned `/usr/local/sbin/ai-quota-monitor-restart` helper and a narrow sudoers rule allowing only that helper. `SystemService` uses `sudo -n` for this helper when a non-root Proxmox/native web update requests `--restart`; root CLI updates fall back to direct `systemctl restart`.
 
 The dashboard uses `POST /api/system/update/check` for update availability checks. The check fetches upstream metadata, compares the current checkout with the configured remote branch, ignores untracked files, and reports whether an in-app install can safely fast-forward. `POST /api/system/update` remains the mutating path for dry runs and real installs.
+
+### Runtime diagnostics
+
+`GET /api/system/runtime` reports aggregate active app-server processes, active
+notification listeners, and telemetry runtime counters. `rss_bytes` is the current
+resident memory of the web process on Linux; it excludes child processes and is
+`null` when unavailable. `app_server_rss_bytes` sums readable RSS for tracked running
+app-server children, including registered listeners and polling clients. It excludes
+SDK processes and descendants, and can omit children that exit or become unreadable
+during collection; it is `null` without Linux procfs. These are per-process, in-memory diagnostics, reset on
+restart, and contain no account identities or credentials.
+
+Notification listeners remain dedicated long-running clients per connected account.
+Reusing them for polling would couple request lifetimes and concurrent operations to
+the notification connection, so polling continues to use separate short-lived clients.
+Listener reload and shutdown are serialized to prevent duplicate clients.

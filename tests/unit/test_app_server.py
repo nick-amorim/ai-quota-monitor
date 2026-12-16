@@ -2,9 +2,27 @@ from __future__ import annotations
 
 import json
 import queue
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
 
 from ai_quota_monitor.models import Account
-from ai_quota_monitor.services.app_server import CodexAppServerClient
+from ai_quota_monitor.services.app_server import (
+    CodexAppServerClient,
+    CodexAppServerError,
+    active_process_count,
+)
+
+
+def make_account(tmp_path):
+    return Account(
+        name="Account A",
+        slug="account-a",
+        codex_home=str(tmp_path / "codex-home"),
+        workspace_path=str(tmp_path / "workspace"),
+    )
 
 
 class FakeStdin:
@@ -88,12 +106,7 @@ class FakeProcess:
 
 
 def test_app_server_client_sends_initialize_and_account_requests(tmp_path):
-    account = Account(
-        name="Account A",
-        slug="account-a",
-        codex_home=str(tmp_path / "codex-home"),
-        workspace_path=str(tmp_path / "workspace"),
-    )
+    account = make_account(tmp_path)
     created = {}
 
     def fake_factory(args, **kwargs):
@@ -112,7 +125,9 @@ def test_app_server_client_sends_initialize_and_account_requests(tmp_path):
         limits_result = client.read_rate_limits()
 
     assert created["args"] == ["codex", "app-server", "--listen", "stdio://"]
-    assert created["kwargs"]["env"]["CODEX_HOME"] == str((tmp_path / "codex-home").resolve())
+    assert created["kwargs"]["env"]["CODEX_HOME"] == str(
+        (tmp_path / "codex-home").resolve()
+    )
     assert created["kwargs"]["env"]["CODEX_API_KEY"] == ""
     assert created["kwargs"]["cwd"] == str((tmp_path / "workspace").resolve())
     assert account_result["requiresOpenaiAuth"] is True
@@ -128,12 +143,7 @@ def test_app_server_client_sends_initialize_and_account_requests(tmp_path):
 
 
 def test_app_server_client_dispatches_notifications_between_responses(tmp_path):
-    account = Account(
-        name="Account A",
-        slug="account-a",
-        codex_home=str(tmp_path / "codex-home"),
-        workspace_path=str(tmp_path / "workspace"),
-    )
+    account = make_account(tmp_path)
     notifications = []
 
     def fake_factory(args, **kwargs):
@@ -151,3 +161,124 @@ def test_app_server_client_dispatches_notifications_between_responses(tmp_path):
     assert len(notifications) == 1
     assert notifications[0].method == "account/rateLimits/updated"
     assert notifications[0].params["rateLimits"]["primary"]["usedPercent"] == 41
+
+
+def test_initialize_timeout_reaps_real_subprocess(tmp_path):
+
+    account = make_account(tmp_path)
+    created = []
+
+    def factory(*args, **kwargs):
+        process = subprocess.Popen(*args, **kwargs)
+        created.append(process)
+        return process
+
+    baseline = active_process_count()
+    for _ in range(5):
+        script = (
+            "import sys,time; sys.stderr.write('x'*100000); "
+            "sys.stderr.flush(); time.sleep(60)"
+        )
+        client = CodexAppServerClient(
+            account, command=(sys.executable, "-c", script),
+            process_factory=factory, timeout_seconds=0.15,
+        )
+        with pytest.raises(TimeoutError):
+            with client:
+                pass
+        assert not client._reader.is_alive()
+        assert not client._stderr_reader.is_alive()
+        assert created[-1].poll() is not None
+        assert all(
+            stream.closed
+            for stream in (created[-1].stdin, created[-1].stdout, created[-1].stderr)
+        )
+        assert active_process_count() == baseline
+
+
+def test_initialize_error_reaps_real_subprocess(tmp_path):
+
+    account = make_account(tmp_path)
+    baseline = active_process_count()
+    script = "import sys; sys.stdout.write('invalid json\\n'); sys.stdout.flush()"
+    client = CodexAppServerClient(
+        account, command=(sys.executable, "-c", script), timeout_seconds=2
+    )
+    with pytest.raises(CodexAppServerError):
+        with client:
+            pass
+    assert active_process_count() == baseline
+
+
+def test_large_stderr_does_not_block_successful_response(tmp_path):
+
+    account = make_account(tmp_path)
+    script = (
+        "import sys,json,time; "
+        "request=json.loads(sys.stdin.readline()); "
+        "sys.stderr.buffer.write(b'\\xff' + b'x'*200000); sys.stderr.flush(); "
+        "print(json.dumps({'id': request['id'], 'result': {}}), flush=True); "
+        "time.sleep(60)"
+    )
+    baseline = active_process_count()
+    with CodexAppServerClient(
+        account, command=(sys.executable, "-c", script), timeout_seconds=3
+    ):
+        assert active_process_count() == baseline + 1
+    assert active_process_count() == baseline
+
+
+def test_close_kills_and_waits_after_terminate_timeout(tmp_path):
+
+    class StubbornProcess(FakeProcess):
+        def __init__(self):
+            super().__init__()
+            self.wait_calls = 0
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired("codex", timeout)
+            return super().wait(timeout)
+
+    account = make_account(tmp_path)
+    process = StubbornProcess()
+    baseline = active_process_count()
+    client = CodexAppServerClient(account, process_factory=lambda *a, **kw: process)
+    client.start()
+    client.close()
+    assert process.terminated
+    assert process.wait_calls == 2
+    assert active_process_count() == baseline
+
+
+def test_request_deadline_is_not_reset_by_unrelated_messages(tmp_path, monkeypatch):
+    import ai_quota_monitor.services.app_server as app_server
+
+    client = CodexAppServerClient(
+        make_account(tmp_path), process_factory=lambda *a, **kw: FakeProcess(),
+        timeout_seconds=0.05,
+    )
+    client.start()
+
+    class UnrelatedMessages:
+        def get(self, timeout):
+            return {"id": "another-request", "result": {}}
+
+        def put(self, item):
+            pass
+
+    client._messages = UnrelatedMessages()
+    ticks = iter([0.0, 0.01, 0.03, 0.06])
+    monkeypatch.setattr(
+        app_server, "time", SimpleNamespace(monotonic=lambda: next(ticks))
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            client.request("test")
+    finally:
+        monkeypatch.undo()
+        client.close()

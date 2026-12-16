@@ -249,3 +249,86 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def test_concurrent_refreshes_share_one_backend_call(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from concurrent.futures import Future
+    import ai_quota_monitor.services.telemetry as telemetry
+
+    started, release, joined = Event(), Event(), Event()
+
+    class TrackedFuture(Future):
+        def result(self, *args, **kwargs):
+            joined.set()
+            return super().result(*args, **kwargs)
+
+    monkeypatch.setattr(telemetry, "Future", TrackedFuture)
+
+    class BlockingBackend:
+        calls = 0
+
+        def read_rate_limits(self, account):
+            self.calls += 1
+            started.set()
+            assert release.wait(5)
+            return full_payload()
+
+    backend = BlockingBackend()
+    engine, _, service = make_service(tmp_path, backend)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(service.refresh_account_usage, 1)
+        assert started.wait(5)
+        second = pool.submit(service.refresh_account_usage, 1)
+        assert joined.wait(5)
+        release.set()
+        assert first.result().status == second.result().status == "ok"
+    assert backend.calls == 1
+    engine.dispose()
+
+
+def test_cooldown_increases_and_success_resets_it(tmp_path, monkeypatch):
+    import ai_quota_monitor.services.telemetry as telemetry
+
+    now = [100.0]
+    monkeypatch.setattr(telemetry.time, "monotonic", lambda: now[0])
+    backend = FakeTelemetryBackend([TimeoutError("timeout"), TimeoutError("timeout"), full_payload(), TimeoutError("timeout")])
+    engine, _, service = make_service(tmp_path, backend)
+    assert service.refresh_account_usage(1, force=False).status == "failed"
+    assert service.refresh_account_usage(1, force=False).status == "skipped"
+    now[0] += 60
+    assert service.refresh_account_usage(1, force=False).status == "failed"
+    now[0] += 119
+    assert service.refresh_account_usage(1, force=False).status == "skipped"
+    # A manual refresh bypasses cooldown and resets it on success.
+    assert service.refresh_account_usage(1).status == "ok"
+    assert service.refresh_account_usage(1, force=False).status == "failed"
+    now[0] += 60
+    assert service._cooldowns[1][1] == now[0]
+    assert service.runtime_stats() == {"timeouts": 3, "failed_refreshes": 3, "backoff_skips": 2}
+    engine.dispose()
+
+
+def test_scheduled_poll_observes_cooldown_but_manual_all_bypasses_it(tmp_path):
+    class Backend:
+        calls = 0
+
+        def read_rate_limits(self, account):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("timeout")
+            return full_payload()
+
+    backend = Backend()
+    engine, session_factory, service = make_service(tmp_path, backend)
+    with session_factory() as session:
+        session.get(Account, 1).auth_status = "connected"
+        session.get(Account, 2).auth_status = "not_configured"
+        session.commit()
+    assert service.refresh_connected_accounts()[0].status == "failed"
+    assert service.refresh_connected_accounts()[0].status == "skipped"
+    assert backend.calls == 1
+    assert service.refresh_all_accounts()[0].status == "ok"
+    engine.dispose()

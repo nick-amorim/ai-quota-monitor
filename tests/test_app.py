@@ -747,3 +747,17 @@ def test_pending_recovery_appears_in_dashboard_scheduler_and_monitor(tmp_path):
     assert "Daily recovery" in scheduler.text
     assert 'id="account-grid"' in accounts.text
     assert "Daily_Recovery" not in dashboard.text
+
+
+def test_runtime_api_reports_aggregate_diagnostics(tmp_path):
+    app = make_app(tmp_path)
+    with TestClient(app) as client:
+        response = client.get("/api/system/runtime")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["active_app_server_processes"] >= 0
+    assert data["active_listeners"] >= 0
+    assert isinstance(data["telemetry"], dict)
+    assert data["rss_bytes"] is None or data["rss_bytes"] > 0
+    assert data["app_server_rss_bytes"] is None or data["app_server_rss_bytes"] >= 0
+    assert set(data) == {"active_app_server_processes", "active_listeners", "telemetry", "rss_bytes", "app_server_rss_bytes"}

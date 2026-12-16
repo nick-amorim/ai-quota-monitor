@@ -5,6 +5,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,34 @@ from ai_quota_monitor.services.codex_auth import (
     codex_env_for_account,
     codex_runtime_paths,
 )
+
+
+_active_lock = threading.Lock()
+_active_processes: set[subprocess.Popen] = set()
+
+
+def active_process_count() -> int:
+    with _active_lock:
+        return sum(process.poll() is None for process in _active_processes)
+
+
+def active_process_rss_bytes(proc_root: Path = Path("/proc")) -> int | None:
+    """Sum readable current RSS for tracked running children on Linux."""
+    if not (proc_root / "self" / "status").exists():
+        return None
+    with _active_lock:
+        pids = [process.pid for process in _active_processes if process.poll() is None]
+    total = 0
+    for pid in pids:
+        try:
+            for line in (proc_root / str(pid) / "status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    total += int(line.split()[1]) * 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            # A child can exit between the snapshot and reading procfs.
+            continue
+    return total
 
 
 class CodexAppServerError(RuntimeError):
@@ -49,13 +78,24 @@ class CodexAppServerClient:
         self._timeout_seconds = timeout_seconds
         self._process = None
         self._reader = None
+        self._stderr_reader = None
+        self._stderr_buffer = ""
+        self._stderr_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._messages: queue.Queue[dict[str, Any] | BaseException | None] = queue.Queue()
         self._write_lock = threading.Lock()
 
     def __enter__(self) -> CodexAppServerClient:
-        self.start()
-        self.initialize()
-        return self
+        try:
+            self.start()
+            self.initialize()
+            return self
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
@@ -77,12 +117,24 @@ class CodexAppServerClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             cwd=str(workspace_path),
             env=env,
             bufsize=1,
         )
-        self._reader = threading.Thread(target=self._read_stdout, daemon=True)
-        self._reader.start()
+        with _active_lock:
+            _active_processes.add(self._process)
+        try:
+            self._reader = threading.Thread(target=self._read_stdout, daemon=True)
+            self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
+            self._reader.start()
+            self._stderr_reader.start()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def initialize(self) -> dict[str, Any]:
         result = self.request(
@@ -113,9 +165,13 @@ class CodexAppServerClient:
             message["params"] = params
         self._write_message(message)
 
+        deadline = time.monotonic() + self._timeout_seconds
         while True:
             try:
-                item = self._messages.get(timeout=self._timeout_seconds)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Empty
+                item = self._messages.get(timeout=remaining)
             except queue.Empty as exc:
                 raise TimeoutError(f"Timed out waiting for {method}") from exc
 
@@ -146,17 +202,37 @@ class CodexAppServerClient:
         self._write_message(message)
 
     def close(self) -> None:
-        process = self._process
-        if process is None:
-            return
-
-        if process.poll() is None:
-            process.terminate()
+        with self._close_lock:
+            process = self._process
+            if process is None:
+                return
             try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        self._process = None
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                else:
+                    process.wait()
+            finally:
+                for reader in (self._reader, self._stderr_reader):
+                    if (
+                        reader is not None
+                        and reader.ident is not None
+                        and reader is not threading.current_thread()
+                    ):
+                        reader.join(timeout=5)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None and hasattr(stream, "close"):
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                self._process = None
+                with _active_lock:
+                    _active_processes.discard(process)
 
     def _write_message(self, message: dict[str, Any]) -> None:
         process = self._process
@@ -204,15 +280,23 @@ class CodexAppServerClient:
         )
         return True
 
-    def _stderr_tail(self) -> str:
+    def _read_stderr(self) -> None:
         process = self._process
-        if process is None or process.stderr is None or process.poll() is None:
-            return ""
+        if process is None or process.stderr is None:
+            return
         try:
-            value = process.stderr.read()
-        except Exception:
-            return ""
-        return " ".join(value.split())[-1000:]
+            while True:
+                chunk = process.stderr.read(1024)
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    self._stderr_buffer = (self._stderr_buffer + chunk)[-4096:]
+        except (OSError, ValueError, UnicodeError):
+            pass
+
+    def _stderr_tail(self) -> str:
+        with self._stderr_lock:
+            return " ".join(self._stderr_buffer.split())[-1000:]
 
 
 def _resolve_codex_command(
