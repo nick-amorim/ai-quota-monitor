@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
 
+from ai_quota_monitor.services.app_server import active_process_count, active_process_rss_bytes
 from ai_quota_monitor.services.system import system_info_to_dict, update_result_to_dict
 
 router = APIRouter(prefix="/api/system")
@@ -15,6 +17,28 @@ router = APIRouter(prefix="/api/system")
 async def system_info(request: Request) -> JSONResponse:
     info = await asyncio.to_thread(request.app.state.system_service.info)
     return JSONResponse(content=system_info_to_dict(info))
+
+
+def _current_rss_bytes() -> int | None:
+    """Current resident memory for this process on Linux, if available."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+@router.get("/runtime")
+async def runtime_info(request: Request) -> JSONResponse:
+    return JSONResponse(content={
+        "active_app_server_processes": active_process_count(),
+        "app_server_rss_bytes": active_process_rss_bytes(),
+        "active_listeners": len(request.app.state.rate_limit_listener.active_account_ids),
+        "telemetry": request.app.state.telemetry_service.runtime_stats(),
+        "rss_bytes": _current_rss_bytes(),
+    })
 
 
 @router.post("/update/check")

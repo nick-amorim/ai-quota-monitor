@@ -35,6 +35,7 @@ class RateLimitUpdateListener:
         self._client_factory = client_factory
         self._clients: dict[int, CodexAppServerClient] = {}
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
 
     @property
     def active_account_ids(self) -> list[int]:
@@ -45,6 +46,10 @@ class RateLimitUpdateListener:
         self.reload()
 
     def reload(self) -> None:
+        with self._lifecycle_lock:
+            self._reload()
+
+    def _reload(self) -> None:
         if not self._settings.enable_app_server_notifications:
             self.shutdown()
             return
@@ -65,7 +70,7 @@ class RateLimitUpdateListener:
             self._ensure_account_listener(account)
 
     def shutdown(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             account_ids = list(self._clients)
             for account_id in account_ids:
                 self._close_account(account_id)

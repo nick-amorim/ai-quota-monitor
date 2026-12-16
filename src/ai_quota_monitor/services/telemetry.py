@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
+from concurrent.futures import Future
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -73,8 +76,43 @@ class TelemetryService:
     ) -> None:
         self._session_factory = session_factory
         self._backend_factory = backend_factory
+        self._lock = threading.Lock()
+        self._inflight: dict[int, Future[TelemetryRefreshResult]] = {}
+        self._cooldowns: dict[int, tuple[int, float]] = {}
+        self._stats = {"timeouts": 0, "failed_refreshes": 0, "backoff_skips": 0}
 
-    def refresh_account_usage(self, account_id: int) -> TelemetryRefreshResult:
+    def runtime_stats(self) -> dict[str, int]:
+        with self._lock:
+            return self._stats.copy()
+
+    def refresh_account_usage(self, account_id: int, *, force: bool = True) -> TelemetryRefreshResult:
+        with self._lock:
+            future = self._inflight.get(account_id)
+            if future is None:
+                cooldown = self._cooldowns.get(account_id)
+                if not force and cooldown and time.monotonic() < cooldown[1]:
+                    self._stats["backoff_skips"] += 1
+                    return TelemetryRefreshResult(account_id, "skipped", error="Refresh temporarily delayed")
+                future = Future()
+                self._inflight[account_id] = future
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            return future.result()
+        try:
+            result = self._refresh_account_usage(account_id)
+            future.set_result(result)
+            return result
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(account_id, None)
+
+    def _refresh_account_usage(self, account_id: int) -> TelemetryRefreshResult:
+
         with self._session_factory() as session:
             account = session.scalar(
                 select(Account).where(
@@ -89,6 +127,13 @@ class TelemetryService:
         try:
             payload = self._backend_factory().read_rate_limits(account)
         except Exception as exc:
+            with self._lock:
+                self._stats["failed_refreshes"] += 1
+                if isinstance(exc, TimeoutError):
+                    self._stats["timeouts"] += 1
+                if not isinstance(exc, FileNotFoundError):
+                    failures = self._cooldowns.get(account_id, (0, 0.0))[0] + 1
+                    self._cooldowns[account_id] = (failures, time.monotonic() + min(1800, 60 * 2 ** min(failures - 1, 5)))
             error = _friendly_refresh_error(exc)
             logger.warning(
                 "Usage refresh failed for account %s: %s",
@@ -99,12 +144,15 @@ class TelemetryService:
             self._record_refresh_failure(account_id, error)
             return TelemetryRefreshResult(account_id=account_id, status="failed", error=error)
 
-        return self.record_rate_limit_update(
+        result = self.record_rate_limit_update(
             account_id,
             payload,
             captured_at=captured_at,
             source="codex-app-server",
         )
+        with self._lock:
+            self._cooldowns.pop(account_id, None)
+        return result
 
     def record_rate_limit_update(
         self,
@@ -161,7 +209,7 @@ class TelemetryService:
         with self._session_factory() as session:
             account_ids = [account.id for account in list_accounts(session)]
 
-        return self._refresh_account_ids(account_ids)
+        return self._refresh_account_ids(account_ids, force=True)
 
     def refresh_connected_accounts(self) -> list[TelemetryRefreshResult]:
         with self._session_factory() as session:
@@ -171,13 +219,13 @@ class TelemetryService:
                 if account.enabled and account.auth_status == "connected"
             ]
 
-        return self._refresh_account_ids(account_ids)
+        return self._refresh_account_ids(account_ids, force=False)
 
-    def _refresh_account_ids(self, account_ids: list[int]) -> list[TelemetryRefreshResult]:
+    def _refresh_account_ids(self, account_ids: list[int], *, force: bool) -> list[TelemetryRefreshResult]:
         results = []
         for account_id in account_ids:
             try:
-                results.append(self.refresh_account_usage(account_id))
+                results.append(self.refresh_account_usage(account_id, force=force))
             except KeyError:
                 results.append(
                     TelemetryRefreshResult(

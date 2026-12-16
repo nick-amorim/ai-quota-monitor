@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 from ai_quota_monitor.config import Settings
 from ai_quota_monitor.database import (
     create_database_engine,
@@ -136,5 +138,38 @@ def test_rate_limit_listener_skips_archived_accounts(tmp_path):
         assert listener.active_account_ids == []
         assert FakeAppServerClient.instances == []
     finally:
+        listener.shutdown()
+        engine.dispose()
+
+
+def test_concurrent_reload_starts_only_one_listener(tmp_path):
+    engine, _, listener = make_listener(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowClient(FakeAppServerClient):
+        def start(self):
+            entered.set()
+            assert release.wait(5)
+            super().start()
+
+    listener._client_factory = SlowClient
+    first = threading.Thread(target=listener.reload)
+    second = threading.Thread(target=listener.reload)
+    try:
+        first.start()
+        assert entered.wait(5)
+        second.start()
+        release.set()
+        first.join(5)
+        second.join(5)
+        assert not first.is_alive() and not second.is_alive()
+        assert len(FakeAppServerClient.instances) == 1
+        assert listener.active_account_ids == [1]
+    finally:
+        release.set()
+        first.join(5)
+        if second.ident is not None:
+            second.join(5)
         listener.shutdown()
         engine.dispose()
